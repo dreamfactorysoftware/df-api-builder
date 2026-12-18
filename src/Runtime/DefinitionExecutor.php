@@ -38,8 +38,20 @@ class DefinitionExecutor
      */
     protected $workspaceServices = null;
 
+    /** True when the endpoint policy lets callers supply whole query options. */
+    protected bool $callerQueryParams = false;
+
     /** Per-step execution trace (key/type/target/status/preview/ms) for the test UI. */
     public array $trace = [];
+
+    /** Database query options the database service reads as filter expressions. */
+    protected const FILTER_PARAMS = ['filter', 'having'];
+
+    /** Database query options that hold lists of field names, sort terms or record ids. */
+    protected const NAME_LIST_PARAMS = ['order', 'group', 'fields', 'related', 'ids', 'id_field'];
+
+    /** Context roots that hold caller input. */
+    protected const CALLER_ROOTS = ['path', 'query', 'body'];
 
     /** HTTP verbs a service_request step is allowed to invoke. */
     protected const ALLOWED_METHODS = [
@@ -83,6 +95,9 @@ class DefinitionExecutor
         // (gateway) dispatch via its policy: {"privileged": true}.
         $policy = (array)$endpoint->policy;
         $checkPermission = !(bool)array_get($policy, 'privileged', false);
+        // A filter, having, order, group, fields or related option set to a whole
+        // caller value ("{query.filter}") needs {"caller_query_params": true}.
+        $this->callerQueryParams = (bool)array_get($policy, 'caller_query_params', false);
 
         $last = null;
         foreach ($steps as $index => $step) {
@@ -151,25 +166,28 @@ class DefinitionExecutor
 
     protected function executeServiceRequestStep(array $step, array $context, bool $dryRun = false, bool $checkPermission = true)
     {
-        // Selectors (which service/resource/method to invoke) are admin-authored
-        // and STATIC — never interpolated from caller input — so a caller cannot
-        // redirect the call to an internal service (SSRF). Only params/body below
-        // resolve caller-derived data.
+        // The service and method are admin-authored and used exactly as written.
+        // Placeholders in the resource are filled with single path segments, and
+        // params/body resolve caller-derived data.
         $service = array_get($step, 'service');
-        $resource = array_get($step, 'resource', '');
         $method = strtoupper((string)array_get($step, 'method', Verbs::GET));
-        $params = (array)$this->resolveValue((array)array_get($step, 'params', []), $context);
-        $body = $this->resolveValue(array_get($step, 'body'), $context);
 
         if (empty($service)) {
             throw new BadRequestException('service_request step requires service.');
         }
 
-        $this->assertAllowedStepService($service);
+        $group = $this->assertAllowedStepService($service);
 
         if (!in_array($method, static::ALLOWED_METHODS, true)) {
             throw new BadRequestException("Unsupported HTTP method '{$method}' in service_request step.");
         }
+
+        $resource = $this->resolveResource((string)array_get($step, 'resource', ''), $context);
+        $params = (array)array_get($step, 'params', []);
+        $params = ($group === ServiceTypeGroups::DATABASE)
+            ? $this->resolveQueryParams($params, $context)
+            : (array)$this->resolveValue($params, $context);
+        $body = $this->resolveValue(array_get($step, 'body'), $context);
 
         $sendsBody = !is_null($body) && !in_array($method, [Verbs::GET, Verbs::DELETE], true);
 
@@ -410,7 +428,8 @@ class DefinitionExecutor
             ->all();
     }
 
-    protected function assertAllowedStepService(string $service): void
+    /** Checks the step target and returns its service type group. */
+    protected function assertAllowedStepService(string $service): ?string
     {
         // When the API defines a workspace, a step may only target a service in
         // it — the composition boundary the designer declared. The type allowlist
@@ -436,6 +455,8 @@ class DefinitionExecutor
                 . 'target database, file, or remote API services.'
             );
         }
+
+        return $group;
     }
 
     /**
@@ -498,6 +519,285 @@ class DefinitionExecutor
         }
 
         return $content;
+    }
+
+    /**
+     * Fills {path.*}, {query.*}, {body.*} and {steps.*} placeholders in a
+     * resource path; other braces are kept as written. Each value must be a
+     * single path segment: letters, digits and _ . - ~ : @ (not dots alone).
+     */
+    protected function resolveResource(string $resource, array $context): string
+    {
+        if (!str_contains($resource, '{')) {
+            return $resource;
+        }
+
+        return preg_replace_callback('/\{([^}]+)\}/', function ($matches) use ($context) {
+            $path = trim($matches[1]);
+            $root = strtolower(explode('.', $path, 2)[0]);
+            if (!in_array($root, [...static::CALLER_ROOTS, 'steps'], true)) {
+                return $matches[0];
+            }
+            $value = data_get($context, $path);
+            if (is_int($value) || (is_string($value) && $value !== '')) {
+                $value = (string)$value;
+                if (preg_match('/^[A-Za-z0-9_.\-~:@]+$/D', $value) && trim($value, '.') !== '') {
+                    return $value;
+                }
+            }
+
+            throw new BadRequestException(
+                "Value for {{$path}} in the resource path must be a single non-empty segment "
+                . '(letters, digits and _ . - ~ : @).'
+            );
+        }, $resource);
+    }
+
+    /**
+     * Resolves the params of a step that targets a database service. Filter
+     * options get typed, quoted values; name-list options accept only field
+     * names, sort directions and ids. Every other param resolves as usual.
+     */
+    protected function resolveQueryParams(array $params, array $context): array
+    {
+        $resolved = [];
+        foreach ($params as $key => $value) {
+            $name = strtolower((string)$key);
+            if (is_string($value) && in_array($name, static::FILTER_PARAMS, true)) {
+                $resolved[$key] = $this->fillFilter($name, $value, $context);
+            } elseif (is_array($value) && in_array($name, static::FILTER_PARAMS, true)) {
+                $resolved[$key] = $this->fillFilterObject($name, $value, $context);
+            } elseif (is_string($value) && in_array($name, static::NAME_LIST_PARAMS, true)) {
+                $resolved[$key] = $this->fillNameList($name, $value, $context);
+            } else {
+                $resolved[$key] = $this->resolveValue($value, $context);
+            }
+        }
+
+        return $resolved;
+    }
+
+    /**
+     * Whole-value placeholder check for query options: a caller value may only
+     * become the entire option when the endpoint policy allows it.
+     */
+    protected function assertWholeValueAllowed(string $name, string $path): void
+    {
+        $root = strtolower(explode('.', $path, 2)[0]);
+        $fromCaller = in_array($root, static::CALLER_ROOTS, true);
+        $isFilter = in_array($name, static::FILTER_PARAMS, true);
+        if ($this->callerQueryParams || $name === 'ids' || (!$fromCaller && !$isFilter)) {
+            return;
+        }
+
+        throw new BadRequestException(
+            "The '{$name}' option of this endpoint is set entirely from {{$path}}. "
+            . 'Place the placeholder inside the option text (for example "id = {path.id}"), '
+            . 'or set "caller_query_params": true in the endpoint policy to accept the whole option from the request.'
+        );
+    }
+
+    /**
+     * Fills placeholders in a filter or having expression.
+     *
+     * The template is scanned left to right, tracking quoted literals and
+     * IN (...) lists. A value inside a literal ('{query.s}', '%{query.q}%') is
+     * written as is; outside one, numbers are written as numbers, booleans as
+     * true/false, and text is wrapped in single quotes. Text may not contain
+     * ( ) ' " \ or control characters, nor a comma inside an IN list. Inside an
+     * IN list, a list value expands to its items. Invalid values are rejected.
+     */
+    protected function fillFilter(string $name, string $template, array $context)
+    {
+        if (preg_match('/^\{([^}]+)\}$/', $template, $exact)) {
+            $path = trim($exact[1]);
+            $this->assertWholeValueAllowed($name, $path);
+
+            return data_get($context, $path);
+        }
+
+        $out = '';
+        $quote = null;
+        $lists = [];
+        $len = strlen($template);
+        for ($i = 0; $i < $len;) {
+            $ch = $template[$i];
+            if ($ch === '{' && preg_match('/\G\{([^}]+)\}/', $template, $m, 0, $i)) {
+                $path = trim($m[1]);
+                $inList = $lists !== [] && end($lists) === true;
+                $out .= $this->filterValue($name, $path, data_get($context, $path), $quote !== null, $inList);
+                $i += strlen($m[0]);
+                continue;
+            }
+            if ($quote === null && ($ch === "'" || $ch === '"')) {
+                $quote = $ch;
+            } elseif ($quote !== null && $ch === $quote) {
+                $quote = null;
+            } elseif ($quote === null && $ch === '(') {
+                $lists[] = (bool)preg_match('/\bin\s*$/i', substr($template, 0, $i));
+            } elseif ($quote === null && $ch === ')') {
+                array_pop($lists);
+            }
+            $out .= $ch;
+            $i++;
+        }
+
+        return $out;
+    }
+
+    /** One placeholder value written into a filter expression. */
+    protected function filterValue(string $name, string $path, $value, bool $quoted, bool $inList): string
+    {
+        $where = "Value for {{$path}} in the '{$name}' option";
+        if ($value === null || $value === '') {
+            if ($quoted) {
+                return '';
+            }
+            throw new BadRequestException("{$where} is required.");
+        }
+        if (is_array($value)) {
+            if ($inList && !$quoted && $value !== [] && array_is_list($value)) {
+                return implode(',', array_map(
+                    fn($item) => $this->filterValue($name, $path, $item, false, true),
+                    $value
+                ));
+            }
+            throw new BadRequestException("{$where} must be a single value.");
+        }
+        if (is_bool($value)) {
+            return $value ? 'true' : 'false';
+        }
+        if (is_int($value)) {
+            return (string)$value;
+        }
+        if (is_float($value)) {
+            if (!is_finite($value)) {
+                throw new BadRequestException("{$where} must be a finite number.");
+            }
+            return (string)$value;
+        }
+        if (!is_string($value)) {
+            throw new BadRequestException("{$where} must be text or a number.");
+        }
+        if (!$quoted && preg_match('/^-?\d+(\.\d+)?$/D', $value)) {
+            return $value;
+        }
+        if (preg_match('/[()\'"\\\\\x00-\x1F\x7F]/', $value)) {
+            throw new BadRequestException("{$where} must not contain ( ) ' \" \\ or control characters.");
+        }
+        if ($inList && str_contains($value, ',')) {
+            throw new BadRequestException("{$where} is inside an IN (...) list and must not contain a comma.");
+        }
+
+        return $quoted ? $value : "'{$value}'";
+    }
+
+    /**
+     * Fills placeholders in a filter or having option given in object form
+     * (for example {"customer_id": "{body.cid}"}). Each placeholder value must
+     * be a single text, number or boolean value; lists and objects are accepted
+     * only when the endpoint policy sets caller_query_params. A list whose only
+     * item is one placeholder counts as the whole option.
+     */
+    protected function fillFilterObject(string $name, array $filter, array $context): array
+    {
+        if (count($filter) === 1 && array_is_list($filter) && is_string($filter[0])
+            && preg_match('/^\{([^}]+)\}$/', $filter[0], $exact)) {
+            $this->assertWholeValueAllowed($name, trim($exact[1]));
+        }
+
+        return $this->fillFilterObjectItems($name, $filter, $context);
+    }
+
+    protected function fillFilterObjectItems(string $name, array $filter, array $context): array
+    {
+        $resolved = [];
+        foreach ($filter as $key => $item) {
+            if (is_array($item)) {
+                $resolved[$key] = $this->fillFilterObjectItems($name, $item, $context);
+            } elseif (!is_string($item)) {
+                $resolved[$key] = $item;
+            } elseif (preg_match('/^\{([^}]+)\}$/', $item, $exact)) {
+                $path = trim($exact[1]);
+                $resolved[$key] = $this->filterObjectValue($name, $path, data_get($context, $path), true);
+            } else {
+                $resolved[$key] = preg_replace_callback('/\{([^}]+)\}/', function ($matches) use ($name, $context) {
+                    $path = trim($matches[1]);
+                    $value = $this->filterObjectValue($name, $path, data_get($context, $path), false);
+
+                    return $value === null ? '' : (string)$value;
+                }, $item);
+            }
+        }
+
+        return $resolved;
+    }
+
+    /** One placeholder value written into an object-form filter. */
+    protected function filterObjectValue(string $name, string $path, $value, bool $whole)
+    {
+        $where = "Value for {{$path}} in the '{$name}' option";
+        if ($value === null) {
+            if ($whole && !$this->callerQueryParams) {
+                throw new BadRequestException("{$where} is required.");
+            }
+            return null;
+        }
+        if (is_array($value) || is_object($value)) {
+            if ($whole && $this->callerQueryParams) {
+                return $value;
+            }
+            throw new BadRequestException("{$where} must be a single value.");
+        }
+        if (is_float($value) && !is_finite($value)) {
+            throw new BadRequestException("{$where} must be a finite number.");
+        }
+
+        return $value;
+    }
+
+    /**
+     * Fills placeholders in an order, group, fields, related, ids or id_field
+     * option. Values must be lists of field names, numbers or sort directions
+     * (letters, digits, _ . , and spaces; ids also allow - : @). A list value
+     * is joined with commas. With caller_query_params, values may also use *.
+     */
+    protected function fillNameList(string $name, string $template, array $context)
+    {
+        if (preg_match('/^\{([^}]+)\}$/', $template, $exact)) {
+            $path = trim($exact[1]);
+            $this->assertWholeValueAllowed($name, $path);
+            $value = data_get($context, $path);
+
+            return $value === null ? null : $this->nameListValue($name, $path, $value);
+        }
+
+        return preg_replace_callback('/\{([^}]+)\}/', function ($matches) use ($name, $context) {
+            $path = trim($matches[1]);
+            $value = data_get($context, $path);
+
+            return $value === null ? '' : $this->nameListValue($name, $path, $value);
+        }, $template);
+    }
+
+    protected function nameListValue(string $name, string $path, $value): string
+    {
+        $items = is_array($value) && array_is_list($value) ? $value : [$value];
+        if ($name === 'ids') {
+            $pattern = '/^[A-Za-z0-9_.,:@\- ]*$/D';
+        } else {
+            $pattern = $this->callerQueryParams ? '/^[A-Za-z0-9_.,* ]*$/D' : '/^[A-Za-z0-9_., ]*$/D';
+        }
+        foreach ($items as $item) {
+            if (is_bool($item) || !is_scalar($item) || !preg_match($pattern, (string)$item)) {
+                throw new BadRequestException(
+                    "Value for {{$path}} in the '{$name}' option may contain only field names, "
+                    . 'numbers, sort directions, commas and spaces.'
+                );
+            }
+        }
+
+        return implode(',', array_map('strval', $items));
     }
 
     protected function resolveValue($value, array $context)
